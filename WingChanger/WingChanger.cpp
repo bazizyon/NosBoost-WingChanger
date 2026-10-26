@@ -64,8 +64,18 @@ namespace {
     std::string SettingsPath() {
         char Path[MAX_PATH];
         GetModuleFileNameA(nullptr, Path, MAX_PATH);
-        std::string Dir(Path);
-        return Dir.substr(0, Dir.find_last_of("\\/") + 1) + "mods\\WingChanger.ini";
+        std::string Mods(Path);
+        Mods = Mods.substr(0, Mods.find_last_of("\\/") + 1) + "mods\\";
+        const std::string Shared = Mods + "WingChanger.ini";
+        const char* Account = CachedHost && CachedHost->AccountName ? CachedHost->AccountName() : "";
+        if (!*Account) return Shared;
+        const std::string Folder = Mods + "WingChanger\\accounts\\" + Account + "\\";
+        CreateDirectoryA((Mods + "WingChanger").c_str(), nullptr);
+        CreateDirectoryA((Mods + "WingChanger\\accounts").c_str(), nullptr);
+        CreateDirectoryA(Folder.c_str(), nullptr);
+        const std::string Own = Folder + "WingChanger.ini";
+        if (GetFileAttributesA(Own.c_str()) == INVALID_FILE_ATTRIBUTES) CopyFileA(Shared.c_str(), Own.c_str(), TRUE);
+        return Own;
     }
 
     void LoadSettings() {
