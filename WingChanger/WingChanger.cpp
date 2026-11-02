@@ -3,6 +3,7 @@
 #include <shellapi.h>
 
 #include "ModContract.h"
+#include "ModPinsClient.h"
 #include "CModePacket.h"
 #include "CInfoPacket.h"
 #include "EntityType.h"
@@ -386,13 +387,14 @@ extern "C" {
         return nullptr;
     }
 
-    __declspec(dllexport) void ModStartup(
+    __declspec(dllexport) void ModStart(
         ImGuiContext* Context, const ImGuiMemAllocFunc AllocFunc, const ImGuiMemFreeFunc FreeFunc,
-        void* AllocUserData, const ModHost* Host
+        void* AllocUserData, const ModHost* Host, const uint32_t HostSize
     ) {
         ImGui::SetCurrentContext(Context);
         ImGui::SetAllocatorFunctions(AllocFunc, FreeFunc, AllocUserData);
         CachedHost = Host;
+        Pins::SetIcon(Host, "WingChanger", 1685);
         LoadSettings();
         if (Wings::Find()) Library::Load();
         InstallAll();
@@ -425,6 +427,9 @@ extern "C" {
     }
 
     __declspec(dllexport) void ModTick(TLBSWidget*, TickContext) {
+        const bool On = HasApplied && Overriding();
+        Pins::SetLight(Pins::Green, On ? 160 : 0, On ? "Wing changes applied" : nullptr);
+        Pins::Tick();
         if (CachedHost) {
             if (!Wings::Found()) CachedHost->ReportStatus(ModHealthLevel::Broken, "Wing code not found in the game (game update?).");
             else if (!Library::Loaded()) CachedHost->ReportStatus(ModHealthLevel::Warning, Library::LastError().c_str());
