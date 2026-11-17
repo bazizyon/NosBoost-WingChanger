@@ -25,14 +25,20 @@ add_library(WingChanger SHARED
         WingChanger/Wings.cpp
         WingChanger/Nos.cpp
         WingChanger/Library.cpp
-        ${imgui_SOURCE_DIR}/imgui.cpp
-        ${imgui_SOURCE_DIR}/imgui_draw.cpp
-        ${imgui_SOURCE_DIR}/imgui_tables.cpp
-        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        WingChanger/Render.cpp
+        WingChanger/Names.cpp
+        WingChanger/GameHint.cpp
+        WingChanger/GameCall.cpp
+        WidgetKit/WidgetKit.cpp
+        WidgetKit/Dropdown.cpp
+        WidgetKit/Slider.cpp
+        WidgetKit/ColorPicker.cpp
 )
 
 target_include_directories(WingChanger PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/WidgetKit
+        ${CMAKE_CURRENT_SOURCE_DIR}/WingChanger
         ${nosboost_sdk_SOURCE_DIR}/classes
         ${nosboost_sdk_SOURCE_DIR}/classes/enums
         ${nosboost_sdk_SOURCE_DIR}/classes/structs
@@ -42,7 +48,7 @@ target_include_directories(WingChanger PRIVATE
 )
 
 target_compile_options(WingChanger PRIVATE /EHsc /MP)
-target_link_libraries(WingChanger PRIVATE windowscodecs ole32 shell32)
+target_link_libraries(WingChanger PRIVATE windowscodecs ole32 shell32 psapi)
 
 if(NOT DEFINED ENV{CI})
     set_target_properties(WingChanger PROPERTIES

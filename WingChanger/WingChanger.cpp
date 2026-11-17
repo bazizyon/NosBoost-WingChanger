@@ -1,19 +1,22 @@
 #define NOMINMAX
 #include <windows.h>
-#include <shellapi.h>
 
 #include "ModContract.h"
 #include "ModPinsClient.h"
 #include "CModePacket.h"
 #include "CInfoPacket.h"
 #include "EntityType.h"
+#include "TEWLabel.h"
+#include "WidgetKit.h"
+#include "GameHint.h"
 #include "Wings.h"
 #include "Library.h"
+#include "Render.h"
+#include "Names.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
@@ -30,10 +33,11 @@ namespace {
     };
 
     constexpr uint32_t EffectTextureCache = 1;
+    constexpr uint32_t UiCache = 2;
     constexpr int FirstCustomEffect = 1900;
 
     const ModHost* CachedHost = nullptr;
-    bool WindowVisible = false;
+    uint32_t CachedHostSize = 0;
     Settings Config;
 
     long LocalId = 0;
@@ -50,8 +54,6 @@ namespace {
     std::vector<Library::SavedWing> Saved;
     std::map<int, std::array<int, Wings::MaxUpgrade + 1>> CustomEffects;
     int NextEffect = FirstCustomEffect;
-    char ExportName[64] = "My wing";
-    char ImportPath[MAX_PATH] = "";
     std::string Status;
 
     bool Same(const Wings::Shown& A, const Wings::Shown& B) {
@@ -79,21 +81,49 @@ namespace {
         return Own;
     }
 
-    void LoadSettings() {
+    int ReadInt(const char* Key, const int Default) {
+        return static_cast<int>(GetPrivateProfileIntA("WingChanger", Key, Default, SettingsPath().c_str()));
+    }
+
+    void WriteInt(const char* Key, const int Value) {
+        WritePrivateProfileStringA("WingChanger", Key, std::to_string(Value).c_str(), SettingsPath().c_str());
+    }
+
+    std::string SpSection() {
+        return "Sp" + std::to_string(LastMorph);
+    }
+
+    int ReadSp(const char* Key, const int Default) {
         const std::string Path = SettingsPath();
-        Config.OverrideUpgrade = GetPrivateProfileIntA("WingChanger", "OverrideUpgrade", 0, Path.c_str()) != 0;
-        Config.Upgrade = std::clamp<int>(GetPrivateProfileIntA("WingChanger", "Upgrade", 0, Path.c_str()), 0, Wings::MaxUpgrade);
-        Config.OverrideDesign = GetPrivateProfileIntA("WingChanger", "OverrideDesign", 0, Path.c_str()) != 0;
-        Config.Design = std::clamp<int>(GetPrivateProfileIntA("WingChanger", "Design", 0, Path.c_str()), 0, Wings::MaxCustomDesign);
+        const int Shared = static_cast<int>(GetPrivateProfileIntA("WingChanger", Key, Default, Path.c_str()));
+        return static_cast<int>(GetPrivateProfileIntA(SpSection().c_str(), Key, Shared, Path.c_str()));
+    }
+
+    void WriteSp(const char* Key, const int Value) {
+        WritePrivateProfileStringA(SpSection().c_str(), Key, std::to_string(Value).c_str(), SettingsPath().c_str());
+    }
+
+    void LoadSettings() {
+        Config.OverrideUpgrade = ReadSp("OverrideUpgrade", 0) != 0;
+        Config.Upgrade = std::clamp(ReadSp("Upgrade", 0), 0, Wings::MaxUpgrade);
+        Config.OverrideDesign = ReadSp("OverrideDesign", 0) != 0;
+        Config.Design = std::clamp(ReadSp("Design", 0), 0, Wings::MaxCustomDesign);
     }
 
     void SaveSettings() {
-        const std::string Path = SettingsPath();
-        WritePrivateProfileStringA("WingChanger", "OverrideUpgrade", Config.OverrideUpgrade ? "1" : "0", Path.c_str());
-        WritePrivateProfileStringA("WingChanger", "Upgrade", std::to_string(Config.Upgrade).c_str(), Path.c_str());
-        WritePrivateProfileStringA("WingChanger", "OverrideDesign", Config.OverrideDesign ? "1" : "0", Path.c_str());
-        WritePrivateProfileStringA("WingChanger", "Design", std::to_string(Config.Design).c_str(), Path.c_str());
+        WriteSp("OverrideUpgrade", Config.OverrideUpgrade ? 1 : 0);
+        WriteSp("Upgrade", Config.Upgrade);
+        WriteSp("OverrideDesign", Config.OverrideDesign ? 1 : 0);
+        WriteSp("Design", Config.Design);
     }
+
+    void SetMorph(const int Morph) {
+        if (Morph == LastMorph) return;
+        LastMorph = Morph;
+        LoadSettings();
+        Dirty = true;
+    }
+
 
     int AllocateEffect() {
         while (Library::EffectExists(NextEffect)) NextEffect++;
@@ -185,6 +215,7 @@ namespace {
         Dirty = true;
     }
 
+
     bool IsSpMorph(const long Morph) {
         return Morph > 0 && Morph <= 54 && (Morph < 42 || Morph > 44);
     }
@@ -195,14 +226,14 @@ namespace {
 
     bool OnCInfo(const Packet::CInfoPacket& Packet) {
         LocalId = Packet.characterID;
-        LastMorph = static_cast<int>(Packet.morphVNum);
+        SetMorph(static_cast<int>(Packet.morphVNum));
         SpMode = IsSpMorph(Packet.morphVNum);
         return true;
     }
 
     bool OnCMode(const Packet::CModePacket& Packet) {
         if (Packet.entityType != EntityType::Player || Packet.entityID != CurrentLocalId()) return true;
-        LastMorph = Packet.morphVNum;
+        SetMorph(static_cast<int>(Packet.morphVNum));
         SpMode = Packet.spMode;
         return true;
     }
@@ -232,7 +263,7 @@ namespace {
                 const auto Found = CustomEffects.find(Design);
                 if (Found == CustomEffects.end()) return;
                 Custom = Found->second[Upgrade];
-                if (!Custom) return;
+                if (!Custom && Upgrade) return;
             }
             if (!Dirty && Now.Upgrade == Upgrade && Now.Design == Design && Now.DragonUpgrade == Upgrade) return;
             Wings::Rebuild(Player, Upgrade, Design, Custom);
@@ -252,132 +283,644 @@ namespace {
         HasApplied = true;
     }
 
-    void Wear(int Design) {
+
+    constexpr uint16_t WindowWidth = 591;
+    constexpr uint16_t WindowHeight = 368;
+    constexpr int16_t Pad = 12;
+    constexpr int16_t LeftWidth = 232;
+    constexpr int16_t GridX = 256, GridY = 42, GridW = 323, GridH = 286;
+    constexpr int16_t CardX0 = 12, CardY0 = 10, CardW = 96, CardH = 62, CardGap = 6;
+    constexpr int Columns = 3, Rows = 4, PerPage = Columns * Rows;
+    constexpr int16_t PagerY = 332;
+    constexpr int16_t PreviewY = 42, PreviewW = 232, PreviewH = 152;
+    constexpr int16_t TextY = PreviewY + PreviewH + 6;
+
+    constexpr int ThumbW = 94, ThumbH = 60, ThumbColumns = 10, ThumbSheetW = 1024, ThumbSheetH = 512;
+    constexpr int ThumbSlots = ThumbColumns * (ThumbSheetH / ThumbH);
+    constexpr int FrameW = 226, FrameH = 146, FrameColumns = 4, FrameCount = 24, PreviewSheetW = 1024, PreviewSheetH = 1024;
+    constexpr ULONGLONG RedrawDelayMs = 250;
+
+    constexpr int32_t FillImage = 1593835568;
+    constexpr AtlasFrame WhitePixel{510, 1, 1, 1};
+    const Color HelpColor(255, 150, 200, 255);
+    const Color GreyText(255, 170, 170, 170);
+    const Color GoldFrame(255, 232, 192, 80);
+
+    struct Card {
+        TEWControlWidget* Back = nullptr;
+        TEWControlWidget* Thumb = nullptr;
+        TEWGraphicButtonWidget* Hit = nullptr;
+        int Shown = -2;
+    };
+
+    struct Help {
+        TEWGraphicButtonWidget* Hit;
+        std::vector<std::wstring> Lines;
+    };
+
+    TEWCustomPanelWidget* Window = nullptr;
+    TLBSWidget* AttachedRoot = nullptr;
+    TEWControlWidget* PreviewImage = nullptr;
+    TEWLabel* PreviewEmpty = nullptr;
+    TEWLabel* NameLabel = nullptr;
+    TEWLabel* InfoLabel = nullptr;
+    TEWLabel* StatusLines[2]{};
+    WidgetKit::Slider* UpgradeSlider = nullptr;
+    TEWGraphicButtonWidget* GridHit = nullptr;
+    TEWControlWidget* HoverFill = nullptr;
+    TEWControlWidget* WornEdges[4]{};
+    TEWLabel* AddLabel = nullptr;
+    TEWGraphicButtonWidget* PrevPage = nullptr;
+    TEWGraphicButtonWidget* NextPage = nullptr;
+    TEWLabel* PageLabel = nullptr;
+    std::array<Card, PerPage> Cards;
+    std::vector<Help> Helps;
+    bool HintShown = false;
+    bool PendingToggle = false;
+    int16_t SavedX = 260, SavedY = 120;
+    ULONGLONG PlaceChecked = 0;
+
+    int SliderValue = 0;
+    int Page = 0;
+    int ShownPage = -1;
+    int ShownWorn = -2;
+    int ShownHover = -2;
+    std::wstring ShownTexts[7];
+    bool HiddenForLoad = false;
+    bool OpenBeforeLoad = false;
+
+    int32_t ThumbImage = 0, PreviewImageId = 0;
+    int ThumbUpgrade = -1;
+    size_t ThumbWings = 0;
+    int PreviewDesign = -1, PreviewUpgrade = -1;
+    int PreviewLoop = 2000;
+    bool PreviewHasWing = false;
+    int ShownFrame = -1;
+    ULONGLONG UpgradeChangedAt = 0;
+
+    struct Entry {
+        int Design;
+        std::wstring Name;
+    };
+    std::vector<Entry> List;
+
+    std::wstring Widen(const std::string& Utf8) {
+        const int Size = MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), -1, nullptr, 0);
+        std::wstring Out(Size > 1 ? Size - 1 : 0, L'\0');
+        if (Size > 1) MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), -1, Out.data(), Size);
+        return Out;
+    }
+
+    std::wstring NameOf(const int Design) {
+        for (const Entry& E : List) {
+            if (E.Design == Design) return E.Name;
+        }
+        return std::format(L"Design {}", Design);
+    }
+
+    void BuildList() {
+        List.clear();
+        for (int d = 0; d <= Wings::MaxDesign; d++) {
+            const std::wstring& Name = Names::Wing(d);
+            List.push_back({d, d == 0 ? L"Default wings" : Name.empty() ? std::format(L"Design {}", d) : Name});
+        }
+        for (const auto& Wing : Saved) {
+            if (Wing.Design > Wings::MaxDesign && CustomEffects.contains(Wing.Design)) List.push_back({Wing.Design, Widen(Wing.Name)});
+        }
+    }
+
+    int ShownDesign() {
+        return Config.OverrideDesign ? Config.Design : Real.Design;
+    }
+
+    int ShownUpgrade() {
+        return Config.OverrideUpgrade ? Config.Upgrade : std::min<int>(Real.Upgrade, Wings::MaxUpgrade);
+    }
+
+    int EffectOf(const int Design, const int Upgrade, Render::Overrides& Textures) {
+        Textures.clear();
+        if (Design <= Wings::MaxDesign) return Library::EffectFor(Design, Upgrade);
+        for (const auto& Wing : Saved) {
+            if (Wing.Design != Design) continue;
+            Textures = Render::Overrides(Wing.Textures.begin(), Wing.Textures.end());
+            return Wing.Levels[Upgrade];
+        }
+        return 0;
+    }
+
+    void Attach(TLBSWidget* Parent, TLBSWidget* Child) {
+        if (!Parent || !Child) return;
+        Child->parent = Parent;
+        Parent->childrenList->push_back(Child);
+    }
+
+    void Detach(TLBSWidget* Widget) {
+        if (!Widget) return;
+        Widget->isVisible = false;
+        if (TLBSWidget* Parent = Widget->parent; Parent && Parent->childrenList && Parent->childrenList->index_of(Widget) >= 0) {
+            Parent->childrenList->remove(Widget);
+        }
+    }
+
+    void Show(TLBSWidget* Widget, const bool Visible) {
+        if (Widget && Widget->isVisible != Visible) Widget->isVisible = Visible;
+    }
+
+    void Place(TLBSWidget* Widget, const int16_t X, const int16_t Y, const int16_t W, const int16_t H) {
+        if (!Widget) return;
+        const Rect Wanted{X, Y, static_cast<int16_t>(X + W), static_cast<int16_t>(Y + H)};
+        if (Widget->rect.left != Wanted.left || Widget->rect.top != Wanted.top || Widget->rect.right != Wanted.right ||
+            Widget->rect.bottom != Wanted.bottom) {
+            Widget->rect = Wanted;
+        }
+    }
+
+    void SetText(TEWLabel* Label, std::wstring& Shown, const std::wstring& Text) {
+        if (!Label || Shown == Text) return;
+        Shown = Text;
+        Label->SetText(Text.c_str());
+    }
+
+    TEWLabel* AddText(TLBSWidget* Parent, const int16_t X, const int16_t Y, const int16_t Width, const wchar_t* Text,
+                      const uint8_t Alignment = 1) {
+        TEWLabel* Label = Widget::Create<TEWLabel>(CachedHost);
+        if (!Label) return nullptr;
+        Label->rect = {X, Y, static_cast<int16_t>(X + Width), static_cast<int16_t>(Y + 30)};
+        Label->textAlignment = Alignment;
+        Label->pxPerLine = Width;
+        Label->SetText(Text);
+        Attach(Parent, Label);
+        return Label;
+    }
+
+    TEWControlWidget* AddImage(TLBSWidget* Parent, const int32_t Image, const int16_t ImageW, const int16_t ImageH,
+                               const AtlasFrame Frame, const int16_t X, const int16_t Y, const int16_t W, const int16_t H) {
+        auto* Widget = Widget::Create<TEWControlWidget>(CachedHost);
+        if (!Widget) return nullptr;
+        Widget->isInteractable = false;
+        delete[] Widget->imageData.atlasFrames;
+        Widget->imageData.imageName = Image;
+        Widget->imageData.imageWidth = ImageW;
+        Widget->imageData.imageHeight = ImageH;
+        Widget->imageData.frameCount = 1;
+        Widget->imageData.atlasFrames = new AtlasFrame[1]{Frame};
+        Widget->currentImage = 0;
+        Place(Widget, X, Y, W, H);
+        Attach(Parent, Widget);
+        return Widget;
+    }
+
+    TEWControlWidget* AddFill(TLBSWidget* Parent, const int16_t X, const int16_t Y, const int16_t W, const int16_t H, const Color Fill) {
+        TEWControlWidget* Widget = AddImage(Parent, FillImage, 512, 512, WhitePixel, X, Y, W, H);
+        if (Widget) Widget->color = Fill;
+        return Widget;
+    }
+
+    void SetFrame(TEWControlWidget* Widget, const AtlasFrame Frame) {
+        if (!Widget || !Widget->imageData.atlasFrames) return;
+        AtlasFrame& Now = Widget->imageData.atlasFrames[0];
+        if (Now.topLeftX == Frame.topLeftX && Now.topLeftY == Frame.topLeftY && Now.width == Frame.width && Now.height == Frame.height) return;
+        Now = Frame;
+    }
+
+    TEWGraphicButtonWidget* AddHitArea(TLBSWidget* Parent, const int16_t X, const int16_t Y, const int16_t W, const int16_t H) {
+        auto* Area = Widget::Create<TEWGraphicButtonWidget>(CachedHost);
+        if (!Area) return nullptr;
+        delete[] Area->imageData.atlasFrames;
+        Area->imageData.imageName = FillImage;
+        Area->imageData.imageWidth = 512;
+        Area->imageData.imageHeight = 512;
+        Area->imageData.frameCount = 3;
+        Area->imageData.atlasFrames = new AtlasFrame[3]{{279, 1, 1, 1}, {279, 1, 1, 1}, {279, 1, 1, 1}};
+        Area->drawMode = 0;
+        Area->color = Color(0, 255, 255, 255);
+        Place(Area, X, Y, W, H);
+        Attach(Parent, Area);
+        return Area;
+    }
+
+    TEWGraphicButtonWidget* AddSpriteButton(TLBSWidget* Parent, std::initializer_list<AtlasFrame> Frames, const int16_t X,
+                                            const int16_t Y, const int16_t W, const int16_t H) {
+        auto* Button = Widget::Create<TEWGraphicButtonWidget>(CachedHost);
+        if (!Button) return nullptr;
+        delete[] Button->imageData.atlasFrames;
+        Button->imageData.imageName = 1593835585;
+        Button->imageData.imageWidth = 512;
+        Button->imageData.imageHeight = 512;
+        Button->imageData.frameCount = static_cast<int16_t>(Frames.size());
+        Button->imageData.atlasFrames = new AtlasFrame[Frames.size()];
+        std::copy(Frames.begin(), Frames.end(), Button->imageData.atlasFrames);
+        Button->drawMode = 0;
+        Place(Button, X, Y, W, H);
+        Attach(Parent, Button);
+        return Button;
+    }
+
+    TEWCustomPanelWidget* AddPanel(TLBSWidget* Parent, std::initializer_list<AtlasFrame> Frames, const uint16_t L, const uint16_t T,
+                                   const uint16_t R, const uint16_t B, const int16_t X, const int16_t Y, const int16_t W, const int16_t H) {
+        auto* Frame = Widget::Create<TEWCustomPanelWidget>(CachedHost);
+        if (!Frame) return nullptr;
+        delete[] Frame->imageData.atlasFrames;
+        Frame->imageData.imageName = 1593835585;
+        Frame->imageData.imageWidth = 512;
+        Frame->imageData.imageHeight = 512;
+        Frame->imageData.frameCount = 9;
+        Frame->imageData.atlasFrames = new AtlasFrame[9];
+        std::copy(Frames.begin(), Frames.end(), Frame->imageData.atlasFrames);
+        const auto MiddleW = static_cast<uint16_t>(W - L - R);
+        const auto MiddleH = static_cast<uint16_t>(H - T - B);
+        Frame->nineSliceInfo = {MiddleW, MiddleH, static_cast<uint16_t>(L + MiddleW), static_cast<uint16_t>(T + MiddleH), L, T, R, B};
+        Frame->sliceCount = 1;
+        Frame->drawMode = 5;
+        Place(Frame, X, Y, W, H);
+        Attach(Parent, Frame);
+        return Frame;
+    }
+
+    bool Hovered(const TEWGraphicButtonWidget* Area) {
+        if (!Area || !Area->hovered) return false;
+        for (const TLBSWidget* At = Area; At; At = At->parent) {
+            if (!At->isVisible) return false;
+        }
+        return true;
+    }
+
+    void AddHelp(TLBSWidget* Parent, const int16_t X, const int16_t Y, std::vector<std::wstring> Lines) {
+        if (TEWLabel* Mark = AddText(Parent, X, Y, 22, L"(?)")) Mark->textColor = HelpColor;
+        Helps.push_back({AddHitArea(Parent, X, Y, 18, 15), std::move(Lines)});
+    }
+
+    int32_t BlankImage(const int W, const int H, const uint32_t Mark) {
+        Render::Sheet Blank;
+        Blank.Reset(W, H);
+        Blank.Pixels[0] = Mark;
+        const std::vector<uint8_t> Png = Render::EncodePng(Blank);
+        return CachedHost->LoadUiImage(Png.data(), static_cast<uint32_t>(Png.size()), nullptr, nullptr);
+    }
+
+    void Upload(const int32_t Image, const Render::Sheet& Sheet) {
+        if (!Image) return;
+        const std::vector<uint8_t> Png = Render::EncodePng(Sheet);
+        CachedHost->ReplaceGameTexture(UiCache, Image, Png.data(), static_cast<uint32_t>(Png.size()));
+    }
+
+    void DrawThumbs(const int Upgrade) {
+        Render::Sheet Sheet;
+        Sheet.Reset(ThumbSheetW, ThumbSheetH);
+        const int At = std::max(1, Upgrade);
+        Render::Overrides Textures;
+        for (size_t i = 0; i < List.size() && static_cast<int>(i) < ThumbSlots; i++) {
+            const int Effect = EffectOf(List[i].Design, At, Textures);
+            if (Effect) Render::Draw(Effect, Textures, Sheet, static_cast<int>(i), 1, ThumbColumns, ThumbW, ThumbH, 1, 0.96f);
+        }
+        Render::ForgetTextures();
+        Upload(ThumbImage, Sheet);
+        ThumbUpgrade = Upgrade;
+        ThumbWings = List.size();
+    }
+
+    void DrawPreview(const int Design, const int Upgrade) {
+        PreviewDesign = Design;
+        PreviewUpgrade = Upgrade;
+        Render::Overrides Textures;
+        const int Effect = Upgrade > 0 ? EffectOf(Design, Upgrade, Textures) : 0;
+        Render::Sheet Sheet;
+        Sheet.Reset(PreviewSheetW, PreviewSheetH);
+        PreviewLoop = Effect ? Render::LoopMs(Effect) : 2000;
+        PreviewHasWing = Effect && Render::Draw(Effect, Textures, Sheet, 0, FrameCount, FrameColumns, FrameW, FrameH, PreviewLoop, 0.98f);
+        Render::ForgetTextures();
+        if (PreviewHasWing) Upload(PreviewImageId, Sheet);
+        ShownFrame = -1;
+    }
+
+    void __cdecl OnCard(void* Argument) {
+        const int Slot = static_cast<int>(reinterpret_cast<intptr_t>(Argument));
+        const int Index = Page * PerPage + Slot;
+        if (Index >= static_cast<int>(List.size())) return;
         Config.OverrideDesign = true;
-        Config.Design = Design;
+        Config.Design = List[Index].Design;
         Dirty = true;
         SaveSettings();
     }
 
-    void OpenFolder(const std::string& Folder) {
-        std::error_code Ignored;
-        std::filesystem::create_directories(Folder, Ignored);
-        ShellExecuteA(nullptr, "open", Folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    void __cdecl OnUpgrade(void*, const int Value) {
+        Config.OverrideUpgrade = true;
+        Config.Upgrade = std::clamp(Value, 0, Wings::MaxUpgrade);
+        Dirty = true;
+        UpgradeChangedAt = GetTickCount64();
+        SaveSettings();
     }
 
-    void DrawLibrary() {
-        ImGui::SeparatorText("Wing library");
-        if (!Library::Loaded()) {
-            ImGui::TextDisabled("Not available: %s.", Library::LastError().c_str());
-            return;
+    void __cdecl OnOwnWings(void*) {
+        if (!Overriding()) return;
+        Config.OverrideDesign = false;
+        Config.OverrideUpgrade = false;
+        RestorePending = true;
+        SaveSettings();
+    }
+
+    int PageCount() {
+        return static_cast<int>(List.size()) / PerPage + 1;
+    }
+
+    void __cdecl OnPrevPage(void*) {
+        Page = std::max(0, Page - 1);
+    }
+
+    void __cdecl OnNextPage(void*) {
+        Page = std::min(PageCount() - 1, Page + 1);
+    }
+
+    void PageOf(const int Design) {
+        for (size_t i = 0; i < List.size(); i++) {
+            if (List[i].Design == Design) Page = static_cast<int>(i) / PerPage;
+        }
+    }
+
+    void CreateWindow_(TLBSWidget* Root) {
+        const int ScreenW = Root->rect.right - Root->rect.left;
+        const int ScreenH = Root->rect.bottom - Root->rect.top;
+        const auto X = static_cast<int16_t>(std::clamp<int>(SavedX, 0, std::max(0, ScreenW - WindowWidth)));
+        const auto Y = static_cast<int16_t>(std::clamp<int>(SavedY, 0, std::max(0, ScreenH - WindowHeight)));
+        const WidgetKit::WindowDesc Desc{WidgetKit::WindowStyle::Plain, X, Y, WindowWidth, WindowHeight, L"Wing Changer", true};
+        Window = WidgetKit::CreateGameWindow(CachedHost, Desc);
+        if (!Window) return;
+        Window->isRestrictedToScreen = true;
+        WidgetKit::CloseOnEscape(CachedHost, Window);
+        Window->isVisible = false;
+
+        AddPanel(Window, {{502, 24, 6, 6}, {499, 21, 3, 3}, {502, 21, 6, 3}, {508, 21, 3, 3}, {508, 24, 3, 6},
+                          {508, 30, 3, 3}, {502, 30, 6, 3}, {499, 30, 3, 3}, {499, 24, 3, 6}},
+                 3, 3, 3, 3, Pad, PreviewY, PreviewW, PreviewH);
+        PreviewImage = AddImage(Window, PreviewImageId, PreviewSheetW, PreviewSheetH, {0, 0, FrameW, FrameH},
+                                static_cast<int16_t>(Pad + (PreviewW - FrameW) / 2), static_cast<int16_t>(PreviewY + (PreviewH - FrameH) / 2),
+                                FrameW, FrameH);
+        PreviewEmpty = AddText(Window, Pad, static_cast<int16_t>(PreviewY + PreviewH / 2 - 8), LeftWidth, L"", 3);
+        if (PreviewEmpty) PreviewEmpty->textColor = GreyText;
+        NameLabel = AddText(Window, Pad, TextY, LeftWidth, L"", 3);
+        InfoLabel = AddText(Window, Pad, TextY + 16, LeftWidth, L"", 3);
+        if (InfoLabel) InfoLabel->textColor = GreyText;
+
+        constexpr int16_t UpgradeY = TextY + 44;
+        AddText(Window, Pad, UpgradeY, static_cast<int16_t>(WidgetKit::MeasureText(1, L"Upgrade") + 2), L"Upgrade");
+        AddHelp(Window, static_cast<int16_t>(Pad + WidgetKit::MeasureText(1, L"Upgrade") + 3), UpgradeY, {
+            L"Upgrade",
+            L"The wing level, +0 to +20. Higher levels change",
+            L"how the wing looks, and +0 is no wings.",
+            L"The pictures show this level too.",
+        });
+        SliderValue = ShownUpgrade();
+        WidgetKit::Slider::Desc SliderDesc;
+        SliderDesc.X = 88;
+        SliderDesc.Y = UpgradeY;
+        SliderDesc.Width = 108;
+        SliderDesc.Min = 0;
+        SliderDesc.Max = Wings::MaxUpgrade;
+        SliderDesc.Value = &SliderValue;
+        SliderDesc.ValueWidth = 30;
+        SliderDesc.OnChange = &OnUpgrade;
+        UpgradeSlider = WidgetKit::Slider::Create(CachedHost, SliderDesc);
+        if (UpgradeSlider) Attach(Window, UpgradeSlider->Widget());
+
+        if (auto* Own = Widget::Create<TEWButtonWidget>(CachedHost)) {
+            const auto OwnW = static_cast<int16_t>(WidgetKit::MeasureText(1, L"Use my own wings") + 12);
+            Own->rect.left = Pad;
+            Own->rect.top = UpgradeY + 26;
+            Own->SetWidth(OwnW);
+            Own->SetCaption(L"Use my own wings");
+            Own->textY = 0;
+            WidgetKit::SetOnClick(Own, &OnOwnWings, nullptr);
+            Attach(Window, Own);
+            AddHelp(Window, static_cast<int16_t>(Pad + OwnW + 4), UpgradeY + 27, {
+                L"Use my own wings",
+                L"Stops changing your wings: your real design",
+                L"and upgrade come back.",
+            });
+        }
+        for (int i = 0; i < 2; i++) {
+            StatusLines[i] = AddText(Window, Pad, static_cast<int16_t>(UpgradeY + 54 + i * 16), LeftWidth, L"");
+            if (StatusLines[i]) StatusLines[i]->textColor = GreyText;
         }
 
-        const int BaseDesign = Config.OverrideDesign ? Config.Design : Real.Design;
-        ImGui::PushItemWidth(150.0f);
-        ImGui::InputText("##exportName", ExportName, sizeof(ExportName));
-        ImGui::PopItemWidth();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(BaseDesign > Wings::MaxDesign);
-        if (ImGui::Button(std::format("Export design {}", BaseDesign).c_str())) {
-            std::string Folder;
-            if (Library::Export(BaseDesign, ExportName, Folder)) {
-                Status = "Exported to " + Folder + ". Edit the PNGs, keep the layout, then Refresh.";
-                InstallAll();
-            } else {
-                Status = "Export failed: " + Library::LastError() + ".";
+        TEWCustomPanelWidget* Grid = AddPanel(Window, {{169, 7, 34, 35}, {161, 1, 8, 6}, {169, 1, 34, 6}, {203, 1, 22, 6}, {203, 7, 22, 35},
+                                                       {203, 42, 22, 6}, {169, 42, 34, 6}, {161, 42, 8, 6}, {161, 7, 8, 35}},
+                                              8, 6, 22, 6, GridX, GridY, GridW, GridH);
+        if (Grid) {
+            GridHit = AddHitArea(Grid, 0, 0, GridW, GridH);
+            for (int i = 0; i < PerPage; i++) {
+                const auto Cx = static_cast<int16_t>(CardX0 + i % Columns * (CardW + CardGap));
+                const auto Cy = static_cast<int16_t>(CardY0 + i / Columns * (CardH + CardGap));
+                Cards[i].Back = AddFill(Grid, Cx, Cy, CardW, CardH, Color(20, 255, 255, 255));
+                Cards[i].Thumb = AddImage(Grid, ThumbImage, ThumbSheetW, ThumbSheetH, {0, 0, ThumbW, ThumbH},
+                                          static_cast<int16_t>(Cx + 1), static_cast<int16_t>(Cy + 1), ThumbW, ThumbH);
+            }
+            HoverFill = AddFill(Grid, 0, 0, CardW, CardH, Color(36, 255, 255, 255));
+            Show(HoverFill, false);
+            for (auto*& Edge : WornEdges) {
+                Edge = AddFill(Grid, 0, 0, 1, 1, GoldFrame);
+                Show(Edge, false);
+            }
+            AddLabel = AddText(Grid, 0, 0, CardW, L"+", 3);
+            if (AddLabel) {
+                AddLabel->fontStyle = 3;
+                AddLabel->textColor = Color(255, 138, 150, 168);
+                Show(AddLabel, false);
+            }
+            for (int i = 0; i < PerPage; i++) {
+                Cards[i].Hit = AddHitArea(Grid, static_cast<int16_t>(CardX0 + i % Columns * (CardW + CardGap)),
+                                          static_cast<int16_t>(CardY0 + i / Columns * (CardH + CardGap)), CardW, CardH);
+                if (Cards[i].Hit) WidgetKit::SetOnClick(Cards[i].Hit, &OnCard, reinterpret_cast<void*>(static_cast<intptr_t>(i)));
             }
         }
-        ImGui::EndDisabled();
+        PrevPage = AddSpriteButton(Window, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}}, GridX, PagerY, 12, 19);
+        NextPage = AddSpriteButton(Window, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
+                                   static_cast<int16_t>(GridX + GridW - 12), PagerY, 12, 19);
+        if (PrevPage) WidgetKit::SetOnClick(PrevPage, &OnPrevPage, nullptr);
+        if (NextPage) WidgetKit::SetOnClick(NextPage, &OnNextPage, nullptr);
+        PageLabel = AddText(Window, static_cast<int16_t>(GridX + 14), static_cast<int16_t>(PagerY + 2), GridW - 28, L"", 3);
+        Attach(Root, Window);
+    }
 
-        ImGui::PushItemWidth(150.0f);
-        ImGui::InputTextWithHint("##importPath", "folder with wing.ini", ImportPath, sizeof(ImportPath));
-        ImGui::PopItemWidth();
-        ImGui::SameLine();
-        if (ImGui::Button("Import")) {
-            std::string Path = ImportPath;
-            Path.erase(std::remove(Path.begin(), Path.end(), '"'), Path.end());
-            std::string Folder;
-            if (Library::Import(Path, Folder)) {
-                ImportPath[0] = 0;
-                InstallAll();
-                if (Status.empty()) Status = "Imported into " + Folder + ".";
-            } else {
-                Status = "Import failed: " + Library::LastError() + ".";
-            }
-        }
+    void ForgetWindow() {
+        Window = nullptr;
+        PreviewImage = nullptr;
+        PreviewEmpty = NameLabel = InfoLabel = nullptr;
+        StatusLines[0] = StatusLines[1] = nullptr;
+        UpgradeSlider = nullptr;
+        GridHit = nullptr;
+        HoverFill = nullptr;
+        for (auto*& Edge : WornEdges) Edge = nullptr;
+        AddLabel = nullptr;
+        PrevPage = NextPage = nullptr;
+        PageLabel = nullptr;
+        Cards = {};
+        Helps.clear();
+        ShownPage = ShownWorn = ShownHover = -2;
+        ShownFrame = -1;
+        for (std::wstring& Text : ShownTexts) Text.clear();
+        if (HintShown) GameHint::Hide();
+        HintShown = false;
+        GameHint::Destroy();
+    }
 
-        if (ImGui::Button("Open wings folder")) OpenFolder(Library::WingsDirectory());
-        ImGui::SameLine();
-        if (ImGui::Button("Refresh")) InstallAll();
+    void RememberPlace() {
+        const ULONGLONG Now = GetTickCount64();
+        if (!Window || Now - PlaceChecked < 500) return;
+        PlaceChecked = Now;
+        if (Window->rect.left == SavedX && Window->rect.top == SavedY) return;
+        SavedX = Window->rect.left;
+        SavedY = Window->rect.top;
+        WriteInt("WindowX", SavedX);
+        WriteInt("WindowY", SavedY);
+    }
 
-        if (Saved.empty()) ImGui::TextDisabled("No saved wings yet.");
-        for (const auto& Wing : Saved) {
-            ImGui::PushID(Wing.Folder.c_str());
-            const bool Ready = CustomEffects.contains(Wing.Design);
-            const bool Worn = Config.OverrideDesign && Config.Design == Wing.Design;
-            ImGui::BeginDisabled(!Ready);
-            if (Worn) {
-                if (ImGui::SmallButton("Stop")) {
-                    Config.OverrideDesign = false;
-                    if (!Overriding()) RestorePending = true;
-                    SaveSettings();
+    void LayOutCards() {
+        const int Worn = ShownDesign();
+        if (ShownPage != Page || ThumbWings != List.size()) {
+            ShownPage = Page;
+            for (int i = 0; i < PerPage; i++) {
+                const int Index = Page * PerPage + i;
+                Card& C = Cards[i];
+                const int Wanted = Index < static_cast<int>(List.size()) ? Index : Index == static_cast<int>(List.size()) ? -1 : -2;
+                C.Shown = Wanted;
+                Show(C.Back, Wanted != -2);
+                Show(C.Hit, Wanted != -2);
+                Show(C.Thumb, Wanted >= 0 && Wanted < ThumbSlots);
+                if (Wanted >= 0) SetFrame(C.Thumb, {static_cast<int16_t>(Wanted % ThumbColumns * ThumbW),
+                                                    static_cast<int16_t>(Wanted / ThumbColumns * ThumbH), ThumbW, ThumbH});
+                if (Wanted == -1 && AddLabel) {
+                    Place(AddLabel, static_cast<int16_t>(CardX0 + i % Columns * (CardW + CardGap)),
+                          static_cast<int16_t>(CardY0 + i / Columns * (CardH + CardGap) + CardH / 2 + 4 - 10), CardW, 30);
                 }
-            } else if (ImGui::SmallButton("Wear")) {
-                Wear(Wing.Design);
             }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Folder")) OpenFolder(Wing.Folder);
-            ImGui::SameLine();
-            ImGui::Text("%d  %s", Wing.Design, Wing.Name.c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("from design %d, %d images", Wing.BaseDesign, static_cast<int>(Wing.Textures.size()));
-            ImGui::PopID();
+            Show(AddLabel, static_cast<int>(List.size()) / PerPage == Page);
+            Show(PrevPage, Page > 0);
+            Show(NextPage, Page < PageCount() - 1);
+            const int First = Page * PerPage + 1;
+            const int Last = std::min<int>(static_cast<int>(List.size()), (Page + 1) * PerPage);
+            SetText(PageLabel, ShownTexts[4], First <= Last ? std::format(L"{} - {} of {}", First, Last, List.size())
+                                                            : std::format(L"{} wings", List.size()));
+            ShownWorn = -2;
         }
-
-        if (!Status.empty()) ImGui::TextWrapped("%s", Status.c_str());
+        int WornSlot = -1;
+        for (int i = 0; i < PerPage; i++) {
+            if (Cards[i].Shown >= 0 && List[Cards[i].Shown].Design == Worn) WornSlot = i;
+        }
+        if (WornSlot != ShownWorn) {
+            ShownWorn = WornSlot;
+            if (WornSlot >= 0) {
+                const auto X = static_cast<int16_t>(CardX0 + WornSlot % Columns * (CardW + CardGap));
+                const auto Y = static_cast<int16_t>(CardY0 + WornSlot / Columns * (CardH + CardGap));
+                Place(WornEdges[0], X, Y, CardW, 1);
+                Place(WornEdges[1], X, static_cast<int16_t>(Y + CardH - 1), CardW, 1);
+                Place(WornEdges[2], X, Y, 1, CardH);
+                Place(WornEdges[3], static_cast<int16_t>(X + CardW - 1), Y, 1, CardH);
+            }
+            for (auto* Edge : WornEdges) Show(Edge, WornSlot >= 0);
+        }
+        int HoverSlot = -1;
+        for (int i = 0; i < PerPage; i++) {
+            if (Cards[i].Shown != -2 && Hovered(Cards[i].Hit)) HoverSlot = i;
+        }
+        if (HoverSlot != ShownHover) {
+            ShownHover = HoverSlot;
+            if (HoverSlot >= 0) Place(HoverFill, static_cast<int16_t>(CardX0 + HoverSlot % Columns * (CardW + CardGap)),
+                                      static_cast<int16_t>(CardY0 + HoverSlot / Columns * (CardH + CardGap)), CardW, CardH);
+            Show(HoverFill, HoverSlot >= 0);
+        }
     }
 
-    void DrawWindow() {
-        ImGui::SetNextWindowSize(ImVec2(360, 0), ImGuiCond_FirstUseEver);
-        if (!ImGui::Begin("Wing Changer", &WindowVisible)) {
-            ImGui::End();
+    void UpdateTexts() {
+        const int Design = ShownDesign(), Upgrade = ShownUpgrade();
+        SetText(NameLabel, ShownTexts[0], NameOf(Design));
+        SetText(InfoLabel, ShownTexts[1], std::format(L"Design {} at +{}", Design, Upgrade));
+        std::wstring First, Second;
+        if (!SpMode) First = L"Wings only show in specialist form.";
+        else if (Overriding()) First = std::format(L"Wearing {} +{}.", NameOf(Design), Upgrade);
+        else First = L"Wearing your own wings.";
+        if (!Status.empty()) Second = Widen(Status);
+        else if (Overriding()) Second = std::format(L"Your own: {} +{}.", NameOf(Real.Design), std::min<int>(Real.Upgrade, Wings::MaxUpgrade));
+        SetText(StatusLines[0], ShownTexts[5], First);
+        SetText(StatusLines[1], ShownTexts[6], Second);
+        SetText(PreviewEmpty, ShownTexts[2], PreviewHasWing ? L"" : Upgrade == 0 ? L"+0 is no wings" : L"No picture for this wing");
+        Show(PreviewImage, PreviewHasWing);
+    }
+
+    void UpdatePictures() {
+        const int Upgrade = ShownUpgrade();
+        if (UpgradeSlider && UpgradeSlider->Value() != Upgrade && GetTickCount64() - UpgradeChangedAt > RedrawDelayMs) UpgradeSlider->SetValue(Upgrade);
+        const bool Settled = GetTickCount64() - UpgradeChangedAt > RedrawDelayMs;
+        if (Settled && (ThumbUpgrade != std::max(1, Upgrade) || ThumbWings != List.size())) DrawThumbs(std::max(1, Upgrade));
+        if (Settled && (PreviewDesign != ShownDesign() || PreviewUpgrade != Upgrade)) DrawPreview(ShownDesign(), Upgrade);
+        if (!PreviewHasWing || !PreviewImage) return;
+        const int Frame = static_cast<int>(GetTickCount64() % static_cast<ULONGLONG>(PreviewLoop) * FrameCount / PreviewLoop);
+        if (Frame == ShownFrame) return;
+        ShownFrame = Frame;
+        SetFrame(PreviewImage, {static_cast<int16_t>(Frame % FrameColumns * FrameW), static_cast<int16_t>(Frame / FrameColumns * FrameH),
+                                FrameW, FrameH});
+    }
+
+    void UpdateHint(const TickContext& Context, TLBSWidget* Root) {
+        std::vector<std::wstring> Card;
+        const std::vector<std::wstring>* Lines = nullptr;
+        for (const Help& Entry : Helps) {
+            if (Hovered(Entry.Hit)) Lines = &Entry.Lines;
+        }
+        if (!Lines && ShownHover >= 0) {
+            const int Index = Cards[ShownHover].Shown;
+            if (Index == -1) Card = {L"Add a wing", L"Not ready yet: making new wings comes later."};
+            else if (Index >= 0) {
+                Card = {List[Index].Name, std::format(L"Design {}", List[Index].Design)};
+                Card.emplace_back(List[Index].Design == ShownDesign() ? L"You're wearing it." : L"Click to wear it.");
+            }
+            if (!Card.empty()) Lines = &Card;
+        }
+        if (Lines) {
+            if (GameHint::Create(CachedHost, Root)) GameHint::Show(*Lines, Context.mouseX, Context.mouseY);
+            HintShown = true;
+        } else if (HintShown) {
+            GameHint::Hide();
+            HintShown = false;
+        }
+    }
+
+    void TickWindow(TLBSWidget* Root, const TickContext& Context) {
+        if (Root != AttachedRoot) {
+            ForgetWindow();
+            AttachedRoot = Root;
+            if (!ThumbImage) ThumbImage = BlankImage(ThumbSheetW, ThumbSheetH, 0x01000000u);
+            if (!PreviewImageId) PreviewImageId = BlankImage(PreviewSheetW, PreviewSheetH, 0x02000000u);
+            ThumbUpgrade = PreviewDesign = PreviewUpgrade = -1;
+            CreateWindow_(Root);
+        }
+        if (!Window) return;
+        if (HiddenForLoad) {
+            HiddenForLoad = false;
+            Show(Window, OpenBeforeLoad);
+        }
+        if (PendingToggle) {
+            PendingToggle = false;
+            const bool Open = !Window->isVisible;
+            Show(Window, Open);
+            if (Open) {
+                PageOf(ShownDesign());
+                Window->BubbleUp();
+            }
+        }
+        RememberPlace();
+        if (!Window->isVisible) {
+            if (HintShown) GameHint::Hide();
+            HintShown = false;
             return;
         }
-
-        const bool WasOverriding = Overriding();
-        bool Changed = false;
-        ImGui::PushItemWidth(110.0f);
-        Changed |= ImGui::Checkbox("##useUpgrade", &Config.OverrideUpgrade);
-        ImGui::SameLine();
-        if (ImGui::InputInt("Wing upgrade", &Config.Upgrade)) {
-            Config.Upgrade = std::clamp(Config.Upgrade, 0, Wings::MaxUpgrade);
-            Changed = true;
+        if (UpgradeSlider) UpgradeSlider->Tick(Context);
+        if (Context.mouseWheel != 0 && (Hovered(GridHit) || ShownHover >= 0)) {
+            Page = std::clamp(Page + (Context.mouseWheel < 0 ? 1 : -1), 0, PageCount() - 1);
         }
-        Changed |= ImGui::Checkbox("##useDesign", &Config.OverrideDesign);
-        ImGui::SameLine();
-        if (ImGui::InputInt("Wing design", &Config.Design)) {
-            Config.Design = std::clamp(Config.Design, 0, Wings::MaxCustomDesign);
-            Changed = true;
-        }
-        ImGui::PopItemWidth();
-        if (Config.Design > Wings::MaxDesign && !CustomEffects.contains(Config.Design)) {
-            ImGui::TextDisabled("No saved wing has design %d.", Config.Design);
-        }
-
-        if (Changed) {
-            if (WasOverriding && !Overriding()) RestorePending = true;
-            Dirty = true;
-            SaveSettings();
-        }
-
-        ImGui::Separator();
-        if (!SpMode) {
-            ImGui::TextDisabled("Not in specialist form, wings untouched.");
-        }
-        ImGui::TextDisabled("Real: upgrade %d, design %d", Real.Upgrade, Real.Design);
-        DrawLibrary();
-        ImGui::End();
+        LayOutCards();
+        UpdatePictures();
+        UpdateTexts();
+        UpdateHint(Context, Root);
     }
 }
 
@@ -388,16 +931,17 @@ extern "C" {
     }
 
     __declspec(dllexport) void ModStart(
-        ImGuiContext* Context, const ImGuiMemAllocFunc AllocFunc, const ImGuiMemFreeFunc FreeFunc,
-        void* AllocUserData, const ModHost* Host, const uint32_t HostSize
+        ImGuiContext*, const ImGuiMemAllocFunc, const ImGuiMemFreeFunc, void*, const ModHost* Host, const uint32_t HostSize
     ) {
-        ImGui::SetCurrentContext(Context);
-        ImGui::SetAllocatorFunctions(AllocFunc, FreeFunc, AllocUserData);
         CachedHost = Host;
+        CachedHostSize = HostSize;
         Pins::SetIcon(Host, "WingChanger", 1685);
         LoadSettings();
+        SavedX = static_cast<int16_t>(ReadInt("WindowX", SavedX));
+        SavedY = static_cast<int16_t>(ReadInt("WindowY", SavedY));
         if (Wings::Find()) Library::Load();
         InstallAll();
+        BuildList();
         Packet::SubscribePacket(Host, &OnCInfo);
         Packet::SubscribePacket(Host, &OnCMode);
     }
@@ -413,17 +957,35 @@ extern "C" {
             }
         }
         HasApplied = false;
+        Detach(Window);
+        ForgetWindow();
+        AttachedRoot = nullptr;
         CachedHost = nullptr;
     }
 
-    __declspec(dllexport) void ModEarlyTick(TLBSWidget*, const TickContext tickContext) {
-        if (!Wings::Found()) return;
-        if (!tickContext.isPlayerLoaded) {
-            HasApplied = false;
-            AppliedPlayer = 0;
+    __declspec(dllexport) void ModEarlyTick(TLBSWidget* RootWidget, const TickContext tickContext) {
+        if (!CachedHost) return;
+        static WidgetKit::WindowRaiser Raiser;
+        Raiser.Tick(Window, tickContext);
+        if (Wings::Found()) {
+            if (!tickContext.isPlayerLoaded) {
+                HasApplied = false;
+                AppliedPlayer = 0;
+            } else {
+                Apply();
+            }
+        }
+        if (!tickContext.isPlayerLoaded || !RootWidget || !RootWidget->childrenList) {
+            if (HintShown) GameHint::Hide();
+            HintShown = false;
+            if (Window && !HiddenForLoad) {
+                OpenBeforeLoad = Window->isVisible;
+                HiddenForLoad = true;
+                Show(Window, false);
+            }
             return;
         }
-        Apply();
+        TickWindow(RootWidget, tickContext);
     }
 
     __declspec(dllexport) void ModTick(TLBSWidget*, TickContext) {
@@ -433,12 +995,12 @@ extern "C" {
         if (CachedHost) {
             if (!Wings::Found()) CachedHost->ReportStatus(ModHealthLevel::Broken, "Wing code not found in the game (game update?).");
             else if (!Library::Loaded()) CachedHost->ReportStatus(ModHealthLevel::Warning, Library::LastError().c_str());
+            else if (!Render::Open()) CachedHost->ReportStatus(ModHealthLevel::Warning, "Couldn't open NStgeData.NOS: no wing pictures.");
             else CachedHost->ReportStatus(ModHealthLevel::Ok, "");
         }
-        if (WindowVisible) DrawWindow();
     }
 
     __declspec(dllexport) void ModToggleMainWindow() {
-        WindowVisible = !WindowVisible;
+        PendingToggle = true;
     }
 }
