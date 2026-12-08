@@ -4,14 +4,18 @@
 #include <cstring>
 
 #include "Wings.h"
+#include "TMapPlayerObj.h"
+#include "TMapMoveObjBase.h"
+#include "TSceneManager.h"
+#include "TList.h"
 
 namespace Wings {
     namespace {
-        constexpr uint32_t FxListOffset = 0xC4;
-        constexpr uint32_t ModelOffset = 0x1B8;
-        constexpr uint32_t UpgradeOffset = 0x21A;
-        constexpr uint32_t DesignOffset = 0x21C;
-        constexpr uint32_t DragonUpgradeOffset = 0x21E;
+        constexpr uint32_t FxListOffset = offsetof(TMapMoveObjBase, fxList);
+        constexpr uint32_t ModelOffset = offsetof(TMapPlayerObj, look);
+        constexpr uint32_t UpgradeOffset = offsetof(TMapPlayerObj, wingUpgrade);
+        constexpr uint32_t DesignOffset = offsetof(TMapPlayerObj, wingDesign);
+        constexpr uint32_t DragonUpgradeOffset = offsetof(TMapPlayerObj, dragonUpgrade);
 
         uintptr_t WingVmt = 0;
         uintptr_t WingCreate = 0;
@@ -156,8 +160,8 @@ namespace Wings {
         }
 
         void DeleteAllOf(uintptr_t List, uintptr_t Vmt) {
-            for (int i = static_cast<int>(Read32(List + 0x08)) - 1; i >= 0; i--) {
-                const uintptr_t Items = Read32(List + 0x04);
+            for (int i = static_cast<int>(Read32(List + offsetof(TList<uintptr_t>, count))) - 1; i >= 0; i--) {
+                const uintptr_t Items = Read32(List + offsetof(TList<uintptr_t>, list));
                 if (InheritsFrom(Read32(Items + i * 4), Vmt)) DeleteFx(List, i);
             }
         }
@@ -239,13 +243,13 @@ namespace Wings {
     uintptr_t LocalPlayer() {
         const uintptr_t Scene = SceneManager();
         if (!Scene) return 0;
-        const uintptr_t Player = Read32(Scene + 0x30);
+        const uintptr_t Player = Read32(Scene + offsetof(TSceneManager, mapPlayerObjPtr));
         return IsClass(Player, "TMapPlayerObj") ? Player : 0;
     }
 
     int32_t LocalPlayerId() {
         const uintptr_t Scene = SceneManager();
-        return Scene ? static_cast<int32_t>(Read32(Scene + 0x2C)) : -1;
+        return Scene ? static_cast<int32_t>(Read32(Scene + offsetof(TSceneManager, playerID))) : -1;
     }
 
     bool Read(uintptr_t Player, Shown& Out) {

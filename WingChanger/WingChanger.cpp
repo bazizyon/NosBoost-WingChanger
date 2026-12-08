@@ -23,6 +23,11 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "TSceneManager.h"
+#include "TMapObjBase.h"
+#include "TMapMoveObjBase.h"
+#include "TMapPlayerObj.h"
+#include "TNTHintWidget.h"
 
 namespace {
     struct Settings {
@@ -926,8 +931,15 @@ namespace {
 
 extern "C" {
     __declspec(dllexport) const ModClassRequirement* ModGetRequirements(size_t* OutCount) {
-        *OutCount = 0;
-        return nullptr;
+        static constexpr ModClassRequirement Requirements[] = {
+            {TSceneManager::ClassName, TSceneManager::Version, TSceneManager::ExpectedSize},
+            {TMapObjBase::ClassName, TMapObjBase::Version, TMapObjBase::ExpectedSize},
+            {TMapMoveObjBase::ClassName, TMapMoveObjBase::Version, TMapMoveObjBase::ExpectedSize},
+            {TMapPlayerObj::ClassName, TMapPlayerObj::Version, TMapPlayerObj::ExpectedSize},
+            {TNTHintWidget::ClassName, TNTHintWidget::Version, TNTHintWidget::ExpectedSize},
+        };
+        *OutCount = std::size(Requirements);
+        return Requirements;
     }
 
     __declspec(dllexport) void ModStart(

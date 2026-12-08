@@ -369,7 +369,6 @@ namespace WidgetKit {
         constexpr int16_t GameTabMargin = 7;
         constexpr int16_t GameTabCap = 3;
         constexpr size_t ButtonToggles = 0xE0;
-        constexpr size_t ButtonStates = 0xAA;
         const Color GameTabCaptionOff(255, 0xC5, 0xC7, 0xC4);
 
         constexpr int16_t GameTabTop = GameTabsBottom - GameTabHeight;
@@ -410,7 +409,7 @@ namespace WidgetKit {
         Button->drawMode = 4;
         Button->rect = Rect;
         reinterpret_cast<uint8_t*>(Button)[ButtonToggles] = 1;
-        *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(Button) + ButtonStates) = 2;
+        reinterpret_cast<TEWCustomPanelWidget*>(Button)->sliceCount = 2;
         SetOnClick(Button, OnClick, Argument);
         AddChild(Window, Button);
         Tab.Button = Button;
