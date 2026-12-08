@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <initializer_list>
+#include <vector>
 
 namespace {
     void AddChild(TLBSWidget* Parent, TLBSWidget* Child) {
@@ -17,6 +18,34 @@ namespace {
     constexpr int16_t PagerArrowWidth = 12;
     constexpr int16_t PagerHeight = 19;
     constexpr int WheelRows = 3;
+
+    std::vector<WidgetKit::Dropdown*>& AllDropdowns() {
+        static std::vector<WidgetKit::Dropdown*> List;
+        return List;
+    }
+
+    void RemoveChild(TLBSWidget* Child) {
+        TLBSWidget* Parent = Child ? Child->parent : nullptr;
+        if (Parent && Parent->childrenList && Parent->childrenList->index_of(Child) >= 0) Parent->childrenList->remove(Child);
+        if (Child) Child->parent = nullptr;
+    }
+
+    bool ScreenOrigin(const TLBSWidget* Widget, int32_t& Left, int32_t& Top, TLBSWidget*& Screen) {
+        Left = 0;
+        Top = 0;
+        Screen = nullptr;
+        for (const TLBSWidget* At = Widget; At; At = At->parent) {
+            if (!At->isVisible) return false;
+            if (!At->parent) {
+                Screen = const_cast<TLBSWidget*>(At);
+                break;
+            }
+            Left += At->rect.left;
+            Top += At->rect.top;
+            if (At->parent->childrenList && At->parent->childrenList->index_of(const_cast<TLBSWidget*>(At)) < 0) return false;
+        }
+        return Screen != nullptr && Screen != Widget;
+    }
 
     void SetVisible(TLBSWidget* Widget, const bool Visible) {
         if (Widget && Widget->isVisible != Visible) Widget->isVisible = Visible;
@@ -54,31 +83,35 @@ namespace WidgetKit {
         auto* Self = new Dropdown();
         Self->Settings = Desc;
         Self->Settings.VisibleRows = std::max(1, Desc.VisibleRows);
-        const int16_t Width = Desc.Width;
+        const int16_t Width = std::max<int16_t>(Desc.Width, DropdownArrowWidth + 20);
+        Self->Settings.Width = Width;
+        const auto CaptionWidth = static_cast<int16_t>(Width - DropdownArrowWidth);
 
         Self->Root = Widget::Create<TLBSWidget>(Host);
+        Self->Popup = Widget::Create<TLBSWidget>(Host);
         Self->Header = Widget::Create<TEWButtonWidget>(Host);
         Self->Arrow = CreateSpriteButton(Host, TEWButtonWidget::RowImageName, {{476, 381, 17, 18}, {494, 381, 17, 18}});
-        if (!Self->Root || !Self->Header || !Self->Arrow) {
+        if (!Self->Root || !Self->Popup || !Self->Header || !Self->Arrow) {
             delete Self;
             return nullptr;
         }
-        Place(Self->Root, Desc.X, Desc.Y, Width + DropdownArrowWidth, 18);
+        Place(Self->Root, Desc.X, Desc.Y, Width, 18);
+        Place(Self->Popup, 0, 0, Width, 0);
+        Self->Popup->isVisible = false;
 
         Self->Header->UseHeaderLook();
-        Self->Header->SetWidth(Width);
+        Self->Header->SetWidth(CaptionWidth);
         SetOnClick(Self->Header, &OnToggle, Self);
         AddChild(Self->Root, Self->Header);
 
-        Place(Self->Arrow, Width, 0, DropdownArrowWidth, 18);
+        Place(Self->Arrow, CaptionWidth, 0, DropdownArrowWidth, 18);
         SetOnClick(Self->Arrow, &OnToggle, Self);
         AddChild(Self->Root, Self->Arrow);
 
         if (Desc.Filterable) {
-            Self->Filter = CreateEditBox(Host, 0, DropdownRowHeight, Width, DropdownFilterHeight);
+            Self->Filter = CreateEditBox(Host, 0, 0, Width, DropdownFilterHeight);
             if (Self->Filter.Frame) {
-                Self->Filter.Frame->isVisible = false;
-                AddChild(Self->Root, Self->Filter.Frame);
+                AddChild(Self->Popup, Self->Filter.Frame);
             }
         }
 
@@ -88,7 +121,7 @@ namespace WidgetKit {
             Row->isVisible = false;
             auto* Binding = new RowBinding{Self, i};
             SetOnClick(Row, &OnRow, Binding);
-            AddChild(Self->Root, Row);
+            AddChild(Self->Popup, Row);
             Self->Rows.push_back(Row);
             Self->Bindings.push_back(Binding);
         }
@@ -104,7 +137,7 @@ namespace WidgetKit {
             Self->PageBack->color = Color(240, 22, 22, 22);
             Self->PageBack->isInteractable = false;
             Self->PageBack->isVisible = false;
-            AddChild(Self->Root, Self->PageBack);
+            AddChild(Self->Popup, Self->PageBack);
         }
         Self->PrevPage = CreateSpriteButton(Host, 1593835585, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}});
         Self->NextPage = CreateSpriteButton(Host, 1593835585, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}});
@@ -113,7 +146,7 @@ namespace WidgetKit {
                                  static_cast<TLBSWidget*>(Self->PageLabel)}) {
             if (!Part) continue;
             Part->isVisible = false;
-            AddChild(Self->Root, Part);
+            AddChild(Self->Popup, Part);
         }
         if (Self->PrevPage) SetOnClick(Self->PrevPage, &OnPrevPage, Self);
         if (Self->NextPage) SetOnClick(Self->NextPage, &OnNextPage, Self);
@@ -125,6 +158,7 @@ namespace WidgetKit {
 
         Self->SetSelected(-1);
         Self->LayOut();
+        AllDropdowns().push_back(Self);
         return Self;
     }
 
@@ -144,13 +178,56 @@ namespace WidgetKit {
         Open = NowOpen;
         if (Open) {
             Scroll = 0;
-            Root->BubbleUp();
+            LayOut();
+            if (!PlacePopup()) {
+                Open = false;
+                LayOut();
+            }
+            return;
         }
+        RemoveChild(Popup);
+        PopupHost = nullptr;
+        SetVisible(Popup, false);
         LayOut();
+    }
+
+    void Dropdown::CloseAll() {
+        for (Dropdown* Each : AllDropdowns()) Each->SetOpen(false);
+    }
+
+    bool Dropdown::PlacePopup() {
+        int32_t Left = 0, Top = 0;
+        TLBSWidget* Screen = nullptr;
+        if (!ScreenOrigin(Root, Left, Top, Screen) || !Screen->childrenList) return false;
+        const auto X = static_cast<int16_t>(Left);
+        const auto Y = static_cast<int16_t>(Top + DropdownRowHeight);
+        if (PopupHost != Screen) {
+            RemoveChild(Popup);
+            AddChild(Screen, Popup);
+            PopupHost = Screen;
+        }
+        TLBSWidget* Window = Root;
+        while (Window->parent && Window->parent != Screen) Window = Window->parent;
+        if (TLBSWidgetList* List = Screen->childrenList; Window->parent == Screen) {
+            int32_t Wanted = List->index_of(Window) + 1;
+            const int32_t At = List->index_of(Popup);
+            if (At >= 0 && At < Wanted) Wanted--;
+            if (At >= 0 && At != Wanted) List->move_to_index(Popup, static_cast<uint32_t>(Wanted));
+        }
+        if (Popup->rect.left != X || Popup->rect.top != Y) {
+            const int16_t Height = Popup->rect.bottom - Popup->rect.top;
+            Popup->rect = {X, Y, static_cast<int16_t>(X + Settings.Width), static_cast<int16_t>(Y + Height)};
+        }
+        SetVisible(Popup, true);
+        return true;
     }
 
     void Dropdown::Tick(const TickContext& Context) {
         if (!Open) return;
+        if (!PlacePopup()) {
+            SetOpen(false);
+            return;
+        }
         if (Filter.Edit) {
             const std::wstring Text = Filter.Edit->GetText();
             if (Text != FilterText) {
@@ -181,21 +258,14 @@ namespace WidgetKit {
     }
 
     bool Dropdown::IsCursorOverList(const int32_t MouseX, const int32_t MouseY) const {
-        int32_t Left = 0, Top = 0;
-        for (const TLBSWidget* Widget = Root; Widget; Widget = Widget->parent) {
-            Left += Widget->rect.left;
-            Top += Widget->rect.top;
-        }
-        const int32_t Right = Left + (Root->rect.right - Root->rect.left);
-        const int32_t Bottom = Top + (Root->rect.bottom - Root->rect.top);
+        const int32_t Left = Popup->rect.left, Top = Popup->rect.top;
+        const int32_t Right = Popup->rect.right, Bottom = Popup->rect.bottom;
         return MouseX >= Left && MouseX < Right && MouseY >= Top && MouseY < Bottom;
     }
 
     void Dropdown::LayOut() {
         const int16_t Width = Settings.Width;
-        int16_t Y = DropdownRowHeight;
-
-        SetVisible(Filter.Frame, Open);
+        int16_t Y = 0;
         if (Filter.Frame) Y += DropdownFilterHeight;
 
         const int First = Scroll;
@@ -231,8 +301,8 @@ namespace WidgetKit {
             Y += PagerHeight + 2;
         }
 
-        Root->rect.right = static_cast<int16_t>(Root->rect.left + Width + DropdownArrowWidth);
-        Root->rect.bottom = static_cast<int16_t>(Root->rect.top + (Open ? Y : 18));
+        Popup->rect.right = static_cast<int16_t>(Popup->rect.left + Width);
+        Popup->rect.bottom = static_cast<int16_t>(Popup->rect.top + Y);
     }
 
     void __cdecl Dropdown::OnToggle(void* Argument) {
